@@ -8,7 +8,7 @@ AVB 2.0 一体化自动重签脚本（内置双密钥: RSA2048 + RSA4096，绿�
   4. 支持在任意目录直接运行（默认扫描当前工作目录），通配 _a / _b / 无后缀的 5 个 AVB 分区，严格排除 abl
   5. 自动按原镜像签名算法匹配对应密钥，自动识别链式（boot/recovery/vbmeta_system）与非链式（init_boot）分区
   6. 无损保留 dtbo/vendor_boot/odm/vendor/system_dlkm 等未改动分区及全部 Properties
-  7. 兼容 KernelSU/Magisk 修补后无页脚且零填充占满分区大小的镜像；离线验签自动映射无槽位后缀别名，修复 _a/_b 验签报错
+  7. 兼容 KernelSU/Magisk 修补后无页脚且零填充占满分区大小的镜像；离线验签使用 PEM 密钥与无槽位别名，完整通过 Linux / Termux 校验
 """
 
 import argparse
@@ -203,7 +203,7 @@ def download_avbtool(dest: Path):
     for url, is_b64 in AVBTOOL_SOURCES:
         print(f"  正在下载 avbtool.py: {url}")
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "avb-resign/2.2"})
+            req = urllib.request.Request(url, headers={"User-Agent": "avb-resign/2.3"})
             with urllib.request.urlopen(req, timeout=25) as resp:
                 raw = resp.read()
             data = base64.b64decode(raw) if is_b64 else raw
@@ -669,12 +669,17 @@ def resign_root_vbmeta(
     return updated_chains, updated_hashes
 
 
-def verify_signed_outputs(avbtool_cmd: list[str], processed: list[dict], tmp_dir: Path):
+def verify_signed_outputs(
+    avbtool_cmd: list[str],
+    processed: list[dict],
+    signed_outputs: dict,
+    tmp_dir: Path,
+):
     """
     离线密码学验签：
-    由于 avbtool verify_image 校验 Hash Descriptor 时会按内部 partition_name（不含 _a/_b）
-    在同目录查找 <partition_name>.img，因此为每个待验签文件建立独立临时软链接别名，
-    既兼容 _a/_b 槽位命名，又避免 _a 与 _b 互相覆盖。
+    1. avbtool verify_image --key 仅接受 PEM 格式密钥（不是二进制 .avbpubkey），因此传入 key_cfg["pem"]。
+    2. avbtool verify_image 校验 Hash Descriptor 时按内部 partition_name（不含 _a/_b）查找同目录 <name>.img，
+       因此为每个待验签文件建立独立临时目录与无槽位别名。
     """
     print("\n[4/4] 执行离线密码学验签与完整性审计...")
     verify_root = tmp_dir / "verify_work"
@@ -683,6 +688,7 @@ def verify_signed_outputs(avbtool_cmd: list[str], processed: list[dict], tmp_dir
     for idx, rec in enumerate(processed):
         dst: Path = rec["dst"]
         base: str = rec["base"]
+        slot: str = rec["slot"]
         chained: bool = rec["chained"]
         orig_meta = rec["orig_meta"]
         key_cfg = rec["key_cfg"]
@@ -709,6 +715,21 @@ def verify_signed_outputs(avbtool_cmd: list[str], processed: list[dict], tmp_dir
                 f"{dst.name} 未改动分区的 Hashtree 描述符发生意外变化！"
             assert new_meta["descriptors"]["props"] == orig_meta["descriptors"]["props"], \
                 f"{dst.name} Properties 发生意外变化！"
+
+            # 根 vbmeta 额外交叉核对下级已重签分区的链式公钥与非链式摘要
+            if base == "vbmeta":
+                for cname, cdesc in new_meta["descriptors"]["chain"].items():
+                    child = pick_slot_match(signed_outputs, cname, slot)
+                    if child and child["key_cfg"]:
+                        assert cdesc["pubkey_sha1"] == child["key_cfg"]["sha1"], \
+                            f"{dst.name} 中链式分区 {cname} 公钥与子镜像不一致！"
+                for hname, hdesc in new_meta["descriptors"]["hash"].items():
+                    child = pick_slot_match(signed_outputs, hname, slot)
+                    if child:
+                        cmeta = read_avb_meta(child["dst"])
+                        assert cmeta and cmeta["descriptors"]["hash"][hname]["digest"] == hdesc["digest"], \
+                            f"{dst.name} 中非链式分区 {hname} 摘要与子镜像不一致！"
+
             print(
                 f"  [PASS] {dst.name:<22} | {key_cfg['algo']:<14} 验签通过 | "
                 f"大小={new_meta['size']} | 公钥={key_cfg['sha1'][:12]}..."
@@ -933,7 +954,7 @@ def main():
                 )
 
         # 阶段 E: 全部在临时区验签通过后再落盘
-        verify_signed_outputs(avbtool_cmd, processed, tmp_dir)
+        verify_signed_outputs(avbtool_cmd, processed, signed_outputs, tmp_dir)
 
         if args.in_place:
             backup_dir.mkdir(parents=True, exist_ok=True)
@@ -943,31 +964,4 @@ def main():
                 rec["final"] = rec["src"]
             print(f"\n  [已备份] 原始文件已保存至: {backup_dir}")
         else:
-            if out_dir.exists() and any(out_dir.iterdir()):
-                old_bk = out_dir.with_name(f"{out_dir.name}_backup_{ts}")
-                out_dir.rename(old_bk)
-                print(f"\n  [已备份] 旧输出目录已重命名为: {old_bk}")
-            out_dir.mkdir(parents=True, exist_ok=True)
-            for rec in processed:
-                final_dst = out_dir / rec["dst"].name
-                shutil.copy2(rec["dst"], final_dst)
-                rec["final"] = final_dst
-
-    manifest = out_dir / "SHA256SUMS.txt"
-    lines = []
-    print("\n=== 全部重签并验签通过！最终产物 ===")
-    for rec in sorted(processed, key=lambda r: r["final"].name):
-        p = rec["final"]
-        digest = sha256_file(p)
-        lines.append(f"{digest}  {p.name}")
-        print(f"  {p.name:<24} {p.stat().st_size:>10} bytes  SHA256: {digest[:16]}...")
-    manifest.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    print(f"\n输出目录: {out_dir}")
-    print(f"校验清单: {manifest}")
-
-
-if __name__ == "__main__":
-    try:
-        main()
-    except KeyboardInterrupt:
-        print("\n已中断。")
+            if out_d
